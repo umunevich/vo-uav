@@ -34,6 +34,9 @@ class VioConfig:
     realign_enabled: bool = True
     realign_max_ratio: float = 1.5
     realign_after_rejections: int = 5
+    # Gyro-aided feature tracking: the camera rotation integrated from the gyro between frames
+    # initialises KLT (the VO trajectory then also uses the gyro, so it is no longer camera-only).
+    gyro_aided_tracking: bool = False
     eskf: dict = field(default_factory=dict)
 
 
@@ -140,7 +143,18 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         img = seq.load_image(i)
         t_ns = int(seq.cam_t_ns[i])
         tic = time.perf_counter()
-        fr = vo.process(img)
+        R_prior = None
+        if vio_cfg.gyro_aided_tracking and i > 0:
+            t_prev = int(seq.cam_t_ns[i - 1])
+            if imu_t0 <= t_prev and t_ns <= imu_t1:
+                bg = ekf.bg if initialized else np.zeros(3)
+                dts, gyr, _acc = imu_segment(seq.imu, t_prev, t_ns)
+                dR_b = np.eye(3)
+                for dt_k, w_k in zip(dts, gyr):
+                    dR_b = dR_b @ so3.exp((w_k - bg) * dt_k)
+                # camera at t_ns expressed in camera at t_prev; bearings map with its transpose
+                R_prior = (R_bc.T @ dR_b @ R_bc).T
+        fr = vo.process(img, R_prior)
         t_vo += time.perf_counter() - tic
         frames.append(fr)
         if fr.ok:

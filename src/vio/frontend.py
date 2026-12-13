@@ -146,12 +146,35 @@ class MonoVO:
         self.anchor_kf = self.anchor_kf[mask]
         self.track_uid = self.track_uid[mask]
 
-    def _track(self, img: np.ndarray) -> None:
+    def predict_rotation(self, px: np.ndarray, R_cur_prev: np.ndarray) -> np.ndarray:
+        """Pixel positions after a pure camera rotation (bearing f_cur = R_cur_prev f_prev),
+        through the distortion model. Points rotated behind the camera keep their position."""
+        if len(px) == 0:
+            return px.astype(np.float32)
+        un = self._undistort(px)
+        f = np.hstack([un, np.ones((len(un), 1))]) @ R_cur_prev.T
+        out = px.astype(np.float64).copy()
+        front = f[:, 2] > 1e-3
+        if front.any():
+            proj, _ = cv2.projectPoints(f[front], np.zeros(3), np.zeros(3), self.K, self.dist)
+            out[front] = proj.reshape(-1, 2)
+        return out.astype(np.float32)
+
+    def _track(self, img: np.ndarray, R_cur_prev: np.ndarray | None = None) -> None:
         if len(self.px) == 0 or self.prev_img is None:
             return
         p0 = self.px.reshape(-1, 1, 2)
-        p1, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_img, img, p0, None, **self.lk_params)
-        p0r, st2, _ = cv2.calcOpticalFlowPyrLK(img, self.prev_img, p1, None, **self.lk_params)
+        if R_cur_prev is None:
+            p1, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_img, img, p0, None, **self.lk_params)
+            p0r, st2, _ = cv2.calcOpticalFlowPyrLK(img, self.prev_img, p1, None, **self.lk_params)
+        else:
+            # Rotation prior (e.g. from a gyroscope) as the initial flow, both directions.
+            flags = self.lk_params.get("flags", 0) | cv2.OPTFLOW_USE_INITIAL_FLOW
+            lk = {**self.lk_params, "flags": flags}
+            p1 = self.predict_rotation(self.px, R_cur_prev).reshape(-1, 1, 2)
+            p1, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_img, img, p0, p1, **lk)
+            p0r = self.predict_rotation(p1.reshape(-1, 2), R_cur_prev.T).reshape(-1, 1, 2)
+            p0r, st2, _ = cv2.calcOpticalFlowPyrLK(img, self.prev_img, p1, p0r, **lk)
         fb = np.linalg.norm(p0.reshape(-1, 2) - p0r.reshape(-1, 2), axis=1)
         h, w = img.shape
         p1 = p1.reshape(-1, 2)
@@ -318,14 +341,16 @@ class MonoVO:
         self._keep(~drop)
         return len(inl)
 
-    def process(self, img: np.ndarray) -> FrameResult:
+    def process(self, img: np.ndarray, R_cur_prev: np.ndarray | None = None) -> FrameResult:
+        """``R_cur_prev``: optional rotation prior of the camera since the previous frame
+        (bearings: f_cur = R_cur_prev f_prev), used only to initialise feature tracking."""
         cfg = self.cfg
         if self.prev_img is None:
             self._restart_reference(img)
             self.prev_img = img
             return FrameResult(False, None, None, self.session, len(self.px), 0, False, "initializing")
 
-        self._track(img)
+        self._track(img, R_cur_prev)
         self.prev_img = img
 
         if not self.initialized:
