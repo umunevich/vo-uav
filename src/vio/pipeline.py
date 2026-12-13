@@ -34,6 +34,12 @@ class VioConfig:
     realign_enabled: bool = True
     realign_max_ratio: float = 1.5
     realign_after_rejections: int = 5
+    # Metric start of a new VO session: the two-view initialisation of the new session
+    # (reference frame -> first tracked frame) is fused as a relative-pose update against
+    # the IMU-propagated filter, so its scale comes from the IMU at once instead of
+    # being re-estimated from the first ~reacq_min_motion_m of motion.
+    session_metric_init: bool = False  # off: see output/dev/session_metric_init (unreliable on EuRoC)
+    session_init_sigma_lam: float = 1.0   # prior on the new session's log-scale before the update
     eskf: dict = field(default_factory=dict)
 
 
@@ -112,6 +118,11 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
     unhealthy = False
     consecutive_rej = 0
     n_realign = 0
+    ref_seen = vo.ref_count          # last reference-frame counter seen from the frontend
+    ref_clone = None                 # (session, anchor_R, anchor_c) if the clone sits at that reference frame
+    n_metric_init, n_metric_init_rej = 0, 0
+    ref_t_ns = 0
+    t_last_upd_ns = 0  # time of the last accepted VO update (IMU-only dead reckoning since)
 
     t_vo = 0.0
     t_ekf = 0.0
@@ -142,6 +153,8 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         tic = time.perf_counter()
         fr = vo.process(img)
         t_vo += time.perf_counter() - tic
+        ref_new = vo.ref_count != ref_seen
+        ref_seen = vo.ref_count
         frames.append(fr)
         if fr.ok:
             vo_traj.add(t_ns, fr.R_wc, fr.c_w)
@@ -187,6 +200,7 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                         for k, f in window[:-1]:
                             vio_traj.add(seq.cam_t_ns[k], R_wv @ f.R_wc, R_wv @ (s * f.c_w))
                         initialized = True
+                        t_last_upd_ns = t_ns
                         init_time_s = (t_ns - int(seq.cam_t_ns[0])) * 1e-9
                         t_last_ns = t_ns
                         clone_frame, clone_session, frames_since_clone = last, last.session, 0
@@ -214,9 +228,28 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                 n_session_switches += 1
                 realign_pending = True
                 sess_win = []
+                metric_ok = False
+                if vio_cfg.session_metric_init and ref_clone is not None and ref_clone[0] == fr.session:
+                    # The clone sits at the new session's reference frame, whose VO pose is the
+                    # session anchor: fuse reference -> this frame as a relative-pose measurement.
+                    _, R_ref, c_ref = ref_clone
+                    dp_vo = R_ref.T @ (fr.c_w - c_ref)
+                    moved = ekf.relative_motion_metric()
+                    sigma_moved = ekf.relative_motion_sigma()
+                    if np.linalg.norm(dp_vo) > 1e-9 and moved > 1e-3:
+                        ekf.reset_scale(np.log(moved / np.linalg.norm(dp_vo)), vio_cfg.session_init_sigma_lam)
+                        metric_ok = ekf.update_relative_pose(R_ref.T @ fr.R_wc, dp_vo)
+                        log(f"  t={(t_ns - int(seq.cam_t_ns[0])) * 1e-9:.1f}s session {fr.session} metric init: "
+                            f"gap={(t_ns - t_last_upd_ns) * 1e-9:.2f}s ref->init={(t_ns - ref_t_ns) * 1e-9:.2f}s "
+                            f"imu_moved={moved:.3f}±{sigma_moved:.3f} m accepted={metric_ok} scale={np.exp(ekf.lam):.4f}")
+                    n_metric_init += int(metric_ok)
+                    if metric_ok:
+                        t_last_upd_ns = t_ns
+                    n_metric_init_rej += int(not metric_ok)
+                ref_clone = None
                 ekf.clone()
                 clone_frame, clone_session, frames_since_clone, clone_t_ns = fr, fr.session, 0, t_ns
-                reacq, reacq_t0 = True, t_ns
+                reacq, reacq_t0 = (not metric_ok), t_ns
             elif reacq:
                 moved = ekf.relative_motion_metric()
                 vo_moved = float(np.linalg.norm(fr.c_w - clone_frame.c_w))
@@ -227,11 +260,14 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                     sigma = 0.15 if moved >= vio_cfg.reacq_min_motion_m else 0.5
                     ekf.reset_scale(np.log(moved / vo_moved), sigma)
                     reacq = False
-                    _vo_update(ekf, clone_frame, fr)
+                    if _vo_update(ekf, clone_frame, fr):
+                        t_last_upd_ns = t_ns
                     ekf.clone()
                     clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
             elif frames_since_clone % vio_cfg.update_stride == 0:
                 accepted = _vo_update(ekf, clone_frame, fr)
+                if accepted:
+                    t_last_upd_ns = t_ns
                 consecutive_rej = 0 if accepted else consecutive_rej + 1
                 if consecutive_rej >= vio_cfg.realign_after_rejections and not unhealthy:
                     unhealthy, realign_pending = True, True
@@ -262,8 +298,15 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                         unhealthy, consecutive_rej = False, 0
                         ekf.clone()
                         clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
-        elif vio_cfg.realign_enabled:
-            sess_win = []
+        else:
+            if vio_cfg.realign_enabled:
+                sess_win = []
+            if ref_new and vio_cfg.session_metric_init:
+                # The frontend took this frame as the reference of its next initialisation:
+                # anchor the clone here (no VO updates happen while tracking is lost).
+                ekf.clone()
+                ref_clone = (fr.session, vo.anchor_R.copy(), vo.anchor_c.copy())
+                ref_t_ns = t_ns
         t_ekf += time.perf_counter() - tic
         R_c, p_c = ekf.camera_pose()
         vio_traj.add(t_ns, R_c, p_c)
@@ -283,6 +326,8 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         "vio_rejected": ekf.n_rejected,
         "vio_session_switches": n_session_switches,
         "vio_realignments": n_realign,
+        "vio_session_metric_inits": n_metric_init,
+        "vio_session_metric_init_rejected": n_metric_init_rej,
         "vio_final_scale": float(np.exp(ekf.lam)) if initialized else float("nan"),
         "vio_final_bg": ekf.bg.tolist(),
         "vio_final_ba": ekf.ba.tolist(),

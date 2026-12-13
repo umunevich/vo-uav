@@ -156,6 +156,13 @@ class ErrorStateEKF:
         cam_c = self.p_c + self.R_c @ self.t_bc
         return float(np.linalg.norm(cam - cam_c))
 
+    def relative_motion_sigma(self) -> float:
+        """1-sigma of the camera displacement since the clone [m], from the filter covariance
+        (position block only; the lever arm adds a negligible orientation term)."""
+        P = self.P
+        C = P[P_, P_] + P[PC_, PC_] - P[P_, PC_] - P[PC_, P_]
+        return float(np.sqrt(max(np.trace(C), 0.0)))
+
     def update_relative_pose(self, dR_meas: np.ndarray, dp_meas_vo: np.ndarray) -> bool:
         """VO relative pose (clone camera -> current camera), translation in VO units."""
         cfg = self.cfg

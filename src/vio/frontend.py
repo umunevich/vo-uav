@@ -82,6 +82,9 @@ class MonoVO:
         )
         self.session = -1
         self._next_lm = 0
+        # Incremented whenever a new two-view reference frame is taken (the frame the next
+        # initialisation is measured from); lets a caller time-stamp that frame.
+        self.ref_count = 0
         self._reset_session(anchor_R=np.eye(3), anchor_c=np.zeros(3), scale_ref_depth=None)
         self.last_good_R = np.eye(3)
         self.last_good_c = np.zeros(3)
@@ -268,6 +271,7 @@ class MonoVO:
         return True
 
     def _restart_reference(self, img: np.ndarray) -> None:
+        self.ref_count += 1
         self.px = np.zeros((0, 2), np.float32)
         self.lm = np.zeros(0, np.int64)
         self.anchor_un = np.zeros((0, 2))
