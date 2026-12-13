@@ -28,6 +28,12 @@ class VioConfig:
     clone_max_age_s: float = 1.0      # keep the clone (relative-pose anchor) up to this age [s]
     reacq_min_motion_m: float = 0.15  # metres moved before re-estimating scale of a new VO session
     reacq_max_time_s: float = 3.0
+    # Failure recovery (VINS-Mono style): re-run the visual-inertial alignment on the current
+    # VO session after a session switch or after repeated chi^2 rejections, and reset
+    # velocity + scale from it if the filter is unhealthy or disagrees by more than this factor.
+    realign_enabled: bool = True
+    realign_max_ratio: float = 1.5
+    realign_after_rejections: int = 5
     eskf: dict = field(default_factory=dict)
 
 
@@ -91,6 +97,11 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
     n_session_switches = 0
     window: list[tuple[int, FrameResult]] = []
     vio_log: list = []
+    sess_win: list[tuple[int, FrameResult]] = []
+    realign_pending = False
+    unhealthy = False
+    consecutive_rej = 0
+    n_realign = 0
 
     t_vo = 0.0
     t_ekf = 0.0
@@ -168,6 +179,8 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
             if fr.session != clone_session:
                 # New VO session: its scale is unrelated to the old one; re-acquire.
                 n_session_switches += 1
+                realign_pending = True
+                sess_win = []
                 ekf.clone()
                 clone_frame, clone_session, frames_since_clone, clone_t_ns = fr, fr.session, 0, t_ns
                 reacq, reacq_t0 = True, t_ns
@@ -185,10 +198,39 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                     ekf.clone()
                     clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
             elif frames_since_clone % vio_cfg.update_stride == 0:
-                _vo_update(ekf, clone_frame, fr)
-                if (t_ns - clone_t_ns) * 1e-9 >= vio_cfg.clone_max_age_s:
+                accepted = _vo_update(ekf, clone_frame, fr)
+                consecutive_rej = 0 if accepted else consecutive_rej + 1
+                if consecutive_rej >= vio_cfg.realign_after_rejections and not unhealthy:
+                    unhealthy, realign_pending = True, True
+                if (t_ns - clone_t_ns) * 1e-9 >= vio_cfg.clone_max_age_s or not accepted:
                     ekf.clone()
                     clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
+
+            # ---- recovery: independent visual-inertial alignment on the current VO session
+            if vio_cfg.realign_enabled and i % vio_cfg.init_stride == 0:
+                if sess_win and (sess_win[-1][1].session != fr.session or i - sess_win[-1][0] != vio_cfg.init_stride):
+                    sess_win = []
+                sess_win.append((i, fr))
+                sess_win = sess_win[-vio_cfg.init_window:]
+                if realign_pending and len(sess_win) == vio_cfg.init_window and not reacq:
+                    res_a = _align_window(seq, sess_win, R_bc, t_bc)
+                    if res_a is not None and res_a.ok:
+                        realign_pending = False
+                        lam_a = float(np.log(res_a.scale))
+                        if unhealthy or abs(lam_a - ekf.lam) > np.log(vio_cfg.realign_max_ratio):
+                            # Velocity from the alignment is in the VO-session frame; map it to the
+                            # filter world with the current (IMU-propagated) orientation.
+                            R_w_vs = ekf.R @ R_bc @ fr.R_wc.T
+                            log(f"  t={(t_ns - int(seq.cam_t_ns[0])) * 1e-9:.1f}s re-aligned: scale "
+                                f"{np.exp(ekf.lam):.4f} -> {res_a.scale:.4f} (unhealthy={unhealthy})")
+                            ekf.reset_velocity_and_scale(R_w_vs @ res_a.velocities_v[-1], lam_a,
+                                                         sigma_v=0.1, sigma_lam=0.15)
+                            n_realign += 1
+                        unhealthy, consecutive_rej = False, 0
+                        ekf.clone()
+                        clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
+        elif vio_cfg.realign_enabled:
+            sess_win = []
         t_ekf += time.perf_counter() - tic
         R_c, p_c = ekf.camera_pose()
         vio_traj.add(t_ns, R_c, p_c)
@@ -205,11 +247,24 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         "vio_updates": ekf.n_updates,
         "vio_rejected": ekf.n_rejected,
         "vio_session_switches": n_session_switches,
+        "vio_realignments": n_realign,
         "vio_final_scale": float(np.exp(ekf.lam)) if initialized else float("nan"),
         "vio_final_bg": ekf.bg.tolist(),
         "vio_final_ba": ekf.ba.tolist(),
     }
     return RunResult(vo_traj, vio_traj, frames, stats, vio_log)
+
+
+def _align_window(seq, window, R_bc, t_bc):
+    ts_w = [int(seq.cam_t_ns[k]) for k, _ in window]
+    preints = []
+    for a, b in zip(ts_w[:-1], ts_w[1:]):
+        pre = ImuPreintegrator()
+        pre.integrate_batch(*imu_segment(seq.imu, a, b))
+        preints.append(pre)
+    return visual_inertial_alignment(
+        np.array([f.c_w for _, f in window]), [f.R_wc for _, f in window], preints, R_bc, t_bc
+    )
 
 
 def _vo_update(ekf: ErrorStateEKF, f0: FrameResult, f1: FrameResult) -> bool:

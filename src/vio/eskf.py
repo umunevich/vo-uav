@@ -208,6 +208,15 @@ class ErrorStateEKF:
         self.P[:, LAM_] = 0.0
         self.P[LAM_, LAM_] = sigma**2
 
+    def reset_velocity_and_scale(self, v: np.ndarray, lam: float, *, sigma_v: float, sigma_lam: float) -> None:
+        """Failure recovery: take velocity and scale from an independent alignment."""
+        self.v = np.asarray(v, dtype=np.float64).copy()
+        self.lam = float(lam)
+        for sl, sig in ((V_, sigma_v), (slice(LAM_, LAM_ + 1), sigma_lam)):
+            self.P[sl, :] = 0.0
+            self.P[:, sl] = 0.0
+            self.P[sl, sl] = np.eye(sl.stop - sl.start) * sig**2
+
     # ------------------------------------------------------------------ outputs
     def camera_pose(self) -> tuple[np.ndarray, np.ndarray]:
         return self.R @ self.R_bc, self.p + self.R @ self.t_bc
