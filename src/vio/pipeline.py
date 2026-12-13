@@ -15,7 +15,7 @@ from src.vio import so3
 from src.vio.eskf import ErrorStateEKF, EskfConfig
 from src.vio.euroc import EurocSequence, imu_segment
 from src.vio.frontend import FrontendConfig, FrameResult, MonoVO
-from src.vio.initializer import visual_inertial_alignment
+from src.vio.initializer import align_session_known_gravity, visual_inertial_alignment
 from src.vio.preintegration import ImuPreintegrator
 
 
@@ -37,6 +37,15 @@ class VioConfig:
     # Gyro-aided feature tracking: the camera rotation integrated from the gyro between frames
     # initialises KLT (the VO trajectory then also uses the gyro, so it is no longer camera-only).
     gyro_aided_tracking: bool = False
+    # Scale re-acquisition of a new VO session. "ratio": IMU-predicted motion / VO motion after
+    # reacq_min_motion_m (depends on the filter's velocity, which drifts during IMU-only gaps).
+    # "aligned": jointly fit velocity and scale on the first reacq_align_min_s..max_s of the
+    # session with gravity known from the filter attitude (align_session_known_gravity).
+    reacq_mode: str = "ratio"
+    reacq_align_stride: int = 4          # frames between samples (0.2 s)
+    reacq_align_min_s: float = 1.0
+    reacq_align_max_s: float = 3.0
+    reacq_align_max_sigma_lam: float = 0.2   # accept early once the fit is this certain
     eskf: dict = field(default_factory=dict)
 
 
@@ -115,6 +124,9 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
     unhealthy = False
     consecutive_rej = 0
     n_realign = 0
+    reacq_win: list[tuple[int, FrameResult]] = []
+    n_reacq_aligned = 0
+    n_reacq_ratio = 0
 
     t_vo = 0.0
     t_ekf = 0.0
@@ -231,6 +243,34 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                 ekf.clone()
                 clone_frame, clone_session, frames_since_clone, clone_t_ns = fr, fr.session, 0, t_ns
                 reacq, reacq_t0 = True, t_ns
+                reacq_win = [(i, fr)]
+            elif reacq and vio_cfg.reacq_mode == "aligned":
+                if i - reacq_win[-1][0] >= vio_cfg.reacq_align_stride:
+                    reacq_win.append((i, fr))
+                span = (t_ns - int(seq.cam_t_ns[reacq_win[0][0]])) * 1e-9
+                if span >= vio_cfg.reacq_align_min_s and reacq_win[-1][0] == i:
+                    R_wv = ekf.R @ R_bc @ fr.R_wc.T          # VO-session frame -> world, filter attitude
+                    res_s = _align_session(seq, reacq_win, R_bc, t_bc, R_wv, ekf)
+                    final = span >= vio_cfg.reacq_align_max_s
+                    if res_s.ok and (res_s.sigma_lam <= vio_cfg.reacq_align_max_sigma_lam or final):
+                        sig = float(np.clip(res_s.sigma_lam, 0.05, 1.0))
+                        ekf.reset_velocity_and_scale(R_wv @ res_s.v_last_v, float(np.log(res_s.scale)),
+                                                     sigma_v=0.1, sigma_lam=sig)
+                        n_reacq_aligned += 1
+                        reacq = False
+                        ekf.clone()
+                        clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
+                    elif final:
+                        # Fit failed or stayed uncertain for reacq_align_max_s: fall back to the ratio rule.
+                        moved = ekf.relative_motion_metric()
+                        vo_moved = float(np.linalg.norm(fr.c_w - clone_frame.c_w))
+                        if vo_moved > 1e-9 and moved > 1e-9:
+                            ekf.reset_scale(np.log(moved / vo_moved), 0.5)
+                            _vo_update(ekf, clone_frame, fr)
+                            n_reacq_ratio += 1
+                        reacq = False
+                        ekf.clone()
+                        clone_frame, frames_since_clone, clone_t_ns = fr, 0, t_ns
             elif reacq:
                 moved = ekf.relative_motion_metric()
                 vo_moved = float(np.linalg.norm(fr.c_w - clone_frame.c_w))
@@ -240,6 +280,7 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                     # metric motion predicted by the IMU-driven filter with the VO motion.
                     sigma = 0.15 if moved >= vio_cfg.reacq_min_motion_m else 0.5
                     ekf.reset_scale(np.log(moved / vo_moved), sigma)
+                    n_reacq_ratio += 1
                     reacq = False
                     _vo_update(ekf, clone_frame, fr)
                     ekf.clone()
@@ -297,6 +338,8 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         "vio_rejected": ekf.n_rejected,
         "vio_session_switches": n_session_switches,
         "vio_realignments": n_realign,
+        "vio_reacq_aligned": n_reacq_aligned,
+        "vio_reacq_ratio": n_reacq_ratio,
         "vio_final_scale": float(np.exp(ekf.lam)) if initialized else float("nan"),
         "vio_final_bg": ekf.bg.tolist(),
         "vio_final_ba": ekf.ba.tolist(),
@@ -313,6 +356,19 @@ def _align_window(seq, window, R_bc, t_bc):
         preints.append(pre)
     return visual_inertial_alignment(
         np.array([f.c_w for _, f in window]), [f.R_wc for _, f in window], preints, R_bc, t_bc
+    )
+
+
+def _align_session(seq, window, R_bc, t_bc, R_wv, ekf):
+    ts_w = [int(seq.cam_t_ns[k]) for k, _ in window]
+    preints = []
+    for a, b in zip(ts_w[:-1], ts_w[1:]):
+        pre = ImuPreintegrator(bg=ekf.bg, ba=ekf.ba)
+        pre.integrate_batch(*imu_segment(seq.imu, a, b))
+        preints.append(pre)
+    g_v = R_wv.T @ ekf.cfg.gravity
+    return align_session_known_gravity(
+        np.array([f.c_w for _, f in window]), [f.R_wc for _, f in window], preints, R_bc, t_bc, g_v
     )
 
 
