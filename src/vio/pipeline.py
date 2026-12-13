@@ -63,7 +63,17 @@ class RunResult:
 
 def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
                  vio_cfg: VioConfig | None = None, run_vio: bool = True,
-                 max_frames: int | None = None, log=print) -> RunResult:
+                 max_frames: int | None = None, log=print,
+                 on_frame=None, should_stop=None) -> RunResult:
+    """Run the frontend (and the EKF if ``run_vio``) over ``seq``.
+
+    ``on_frame(event)`` is called after every frame with a dict
+    ``{i, t_ns, vo_ok, vo_pose, session, vio_new, vio_initialized, scale}`` where
+    ``vo_pose`` is ``(R_wc, c_w)`` or ``None`` and ``vio_new`` lists the ``(t_ns, R, p)``
+    VIO poses produced by this frame (several on the frame that initialises, because
+    the init window is back-filled). ``should_stop()`` is polled before every frame.
+    Both are optional and do not change the estimate.
+    """
     fe_cfg = fe_cfg or FrontendConfig()
     vio_cfg = vio_cfg or VioConfig()
     cam = seq.cam
@@ -105,7 +115,28 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
 
     t_vo = 0.0
     t_ekf = 0.0
+    n_vio_emitted = 0
+    stopped = False
+
+    def emit(i, t_ns, fr):
+        nonlocal n_vio_emitted
+        if on_frame is None:
+            return
+        k0, n_vio_emitted = n_vio_emitted, len(vio_traj.t_ns)
+        on_frame({
+            "i": i, "t_ns": t_ns, "vo_ok": fr.ok,
+            "vo_pose": (fr.R_wc, fr.c_w) if fr.ok else None,
+            "session": fr.session,
+            "vio_new": list(zip(vio_traj.t_ns[k0:], vio_traj.R[k0:], vio_traj.p[k0:])),
+            "vio_initialized": initialized,
+            "scale": float(np.exp(ekf.lam)) if initialized else None,
+        })
+
     for i in range(n):
+        if should_stop is not None and should_stop():
+            stopped = True
+            n = i
+            break
         img = seq.load_image(i)
         t_ns = int(seq.cam_t_ns[i])
         tic = time.perf_counter()
@@ -115,6 +146,7 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         if fr.ok:
             vo_traj.add(t_ns, fr.R_wc, fr.c_w)
         if not run_vio or t_ns < imu_t0 or t_ns > imu_t1:
+            emit(i, t_ns, fr)
             continue
 
         tic = time.perf_counter()
@@ -168,6 +200,7 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
             if initialized:
                 R_c, p_c = ekf.camera_pose()
                 vio_traj.add(t_ns, R_c, p_c)
+            emit(i, t_ns, fr)
             continue
 
         # ---------------- propagate IMU to this frame
@@ -235,9 +268,11 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         R_c, p_c = ekf.camera_pose()
         vio_traj.add(t_ns, R_c, p_c)
         vio_log.append((t_ns, fr.session, ekf.lam, ekf.ba.copy(), ekf.bg.copy(), float(np.sqrt(ekf.P[15, 15]))))
+        emit(i, t_ns, fr)
 
     stats = {
         "frames": n,
+        "stopped": stopped,
         "vo_ok_frames": int(sum(f.ok for f in frames)),
         "vo_sessions": int(vo.session + 1),
         "vo_ms_per_frame": 1000 * t_vo / max(n, 1),
