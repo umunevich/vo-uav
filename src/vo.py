@@ -433,6 +433,27 @@ class VisualOdometry:
 
         return float(np.clip(scale, self.absolute_scale * 0.35, self.absolute_scale * 2.5))
 
+    @staticmethod
+    def _compose_pose(
+        R_wc: np.ndarray,
+        c_w: np.ndarray,
+        R_rel: np.ndarray,
+        t_rel: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Chain a relative motion onto a camera pose.
+
+        ``R_wc`` is the camera-to-world rotation and ``c_w`` the camera centre in
+        world coordinates. ``(R_rel, t_rel)`` follow the OpenCV ``recoverPose``
+        convention ``X_b = R_rel @ X_a + t_rel`` (point transform from the
+        previous camera frame *a* into the new one *b*), so the new camera
+        centre in frame *a* is ``-R_rel.T @ t_rel`` and its orientation is
+        ``R_rel.T``.
+        """
+        t_col = np.asarray(t_rel, dtype=np.float64).reshape(3, 1)
+        new_c = c_w + R_wc @ (-R_rel.T @ t_col)
+        new_R = R_wc @ R_rel.T
+        return new_R, new_c
+
     def _reset_keyframe(self, frame: np.ndarray, pts: np.ndarray) -> None:
         self.kf_frame = frame.copy()
         self.kf_pts = pts.copy()
@@ -503,8 +524,7 @@ class VisualOdometry:
         scale = self._estimate_scale(pa, pb, R_kf, t_unit)
         t_scaled = t_unit * scale
 
-        snapped_R = R_kf @ self.kf_R_w
-        snapped_t = self.kf_t_w + self.kf_R_w @ t_scaled
+        snapped_R, snapped_t = self._compose_pose(self.kf_R_w, self.kf_t_w, R_kf, t_scaled)
 
         # Blend snap with integrated pose to avoid hard jumps.
         blend = 0.45 if parallax > 3.0 else 0.30
@@ -564,8 +584,7 @@ class VisualOdometry:
 
         t_scaled = t_unit * scale
 
-        self.cur_t = self.cur_t + self.cur_R @ t_scaled
-        self.cur_R = R_inc @ self.cur_R
+        self.cur_R, self.cur_t = self._compose_pose(self.cur_R, self.cur_t, R_inc, t_scaled)
 
         self._update_tracking_quality(len(pts_b), tracked_points)
         self.lost_frames = 0
