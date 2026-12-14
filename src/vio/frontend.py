@@ -18,6 +18,9 @@ regions), but estimates motion differently:
    as a new *session*. The new session is attached to the last good pose and its
    scale is chosen so that the median landmark depth matches the previous session
    (a heuristic; the true scale is unobservable for VO alone).
+5. **Relocalisation** (optional, ``reloc_enabled``) – while a new session runs, ORB
+   descriptors of the lost session's landmarks are matched against the current frame
+   (PnP-RANSAC); on success the old session continues with its map and scale.
 
 Geometry is done in undistorted normalised image coordinates (radial-tangential
 model from the calibration); images are tracked in raw form.
@@ -55,6 +58,19 @@ class FrontendConfig:
     tri_min_angle_deg: float = 1.0
     tri_max_reproj_px: float = 2.0
     max_lost: int = 3
+    # Relocalisation: after a tracking loss a new session starts as usual, and for up to
+    # reloc_max_frames the frontend also tries to localise against the lost session's map (ORB
+    # descriptors of its landmarks, PnP). On success the old session continues (same session id,
+    # same scale) and the new one is abandoned.
+    reloc_enabled: bool = False
+    reloc_max_frames: int = 60           # 3 s at 20 Hz
+    reloc_every: int = 2                 # attempt every N frames
+    reloc_max_maps: int = 1              # maps of the most recent lost sessions kept for relocalisation
+    reloc_min_inliers: int = 30
+    reloc_reproj_px: float = 3.0
+    reloc_ratio: float = 0.8
+    reloc_max_jump_depths: float = 2.0   # max distance from the last good pose, in median depths
+    reloc_map_size: int = 6000           # landmarks with descriptors kept for relocalisation
 
 
 @dataclass
@@ -81,15 +97,24 @@ class MonoVO:
             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
         )
         self.session = -1
+        self._next_session = 0
         self._next_lm = 0
         self._reset_session(anchor_R=np.eye(3), anchor_c=np.zeros(3), scale_ref_depth=None)
         self.last_good_R = np.eye(3)
         self.last_good_c = np.zeros(3)
         self.last_median_depth: float | None = None
+        # Single pyramid level: map descriptors are computed at the tracked corners at level 0.
+        self.orb = cv2.ORB_create(nfeatures=1500, nlevels=1, fastThreshold=10)
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        self.reloc_maps: list[dict] = []    # saved states of lost sessions (newest last)
+        self._reloc_tick = 0
+        self.n_reloc = 0
+        self.reloc_failures: dict[str, int] = {}
 
     # ------------------------------------------------------------------ helpers
     def _reset_session(self, anchor_R, anchor_c, scale_ref_depth):
-        self.session += 1
+        self.session = self._next_session      # ids are never reused (relocalisation goes back)
+        self._next_session += 1
         self.initialized = False
         self.prev_img: np.ndarray | None = None
         self.px = np.zeros((0, 2), np.float32)       # current pixel positions of tracks
@@ -110,6 +135,7 @@ class MonoVO:
         self.anchor_c = anchor_c
         self.scale_ref_depth = scale_ref_depth
         self.session_scale = 1.0
+        self.lm_desc: dict[int, np.ndarray] = {}     # landmark id -> latest ORB descriptor
 
     def _undistort(self, px: np.ndarray) -> np.ndarray:
         if len(px) == 0:
@@ -191,7 +217,25 @@ class MonoVO:
             return float("inf")
         return float(np.median(np.linalg.norm(self.px[i_cur] - self.kf_px[i_kf], axis=1)))
 
-    def _mark_keyframe(self) -> int:
+    def _store_descriptors(self, img: np.ndarray) -> None:
+        """ORB descriptors of the tracked landmarks at a keyframe, for relocalisation."""
+        has = np.nonzero(self.lm >= 0)[0]
+        if len(has) == 0:
+            return
+        kps = [cv2.KeyPoint(float(self.px[j, 0]), float(self.px[j, 1]), 31.0, 0.0, 0, 0, int(j)) for j in has]
+        kps, desc = self.orb.compute(img, kps)
+        if desc is None:
+            return
+        for kp, d in zip(kps, desc):
+            lm_id = int(self.lm[kp.class_id])
+            self.lm_desc.pop(lm_id, None)            # re-insert: dict order = recency
+            self.lm_desc[lm_id] = d
+        while len(self.lm_desc) > self.cfg.reloc_map_size:
+            self.lm_desc.pop(next(iter(self.lm_desc)))
+
+    def _mark_keyframe(self, img: np.ndarray | None = None) -> int:
+        if img is not None and self.cfg.reloc_enabled:
+            self._store_descriptors(img)
         self.kf_poses.append((self.R_cw.copy(), self.t_cw.copy()))
         self.kf_px = self.px.copy()
         self.kf_track_ids = self.track_uid.copy()
@@ -286,7 +330,7 @@ class MonoVO:
             self.session_scale = self.scale_ref_depth / depth
         self.initialized = True
         self._keep(self.lm >= 0)
-        self._mark_keyframe()
+        self._mark_keyframe(img)
         self._replenish(img)
         return True
 
@@ -300,6 +344,102 @@ class MonoVO:
         self.landmarks = {}
         self.R_cw, self.t_cw = np.eye(3), np.zeros(3)
         self._add_tracks(self._detect(img, np.zeros((0, 2)), self.cfg.max_corners), 0)
+
+    def _try_relocalize(self, img: np.ndarray) -> bool:
+        """Localise ``img`` against the saved maps (newest first); on success continue that session."""
+        kps = self.orb.detect(img, None)
+        for kp in kps:
+            kp.angle = 0.0      # upright descriptors, like the map's (roll changes little over a loss)
+        kps, desc = self.orb.compute(img, kps)
+        if desc is None or len(kps) < self.cfg.reloc_min_inliers:
+            return self._reloc_fail("few_kps")
+        for rl in reversed(list(self.reloc_maps)):
+            if self._relocalize_in(img, kps, desc, rl):
+                return True
+        return False
+
+    def _snapshot(self) -> dict | None:
+        if not (self.cfg.reloc_enabled and self.initialized and len(self.lm_desc) >= self.cfg.reloc_min_inliers):
+            return None
+        return dict(session=self.session, landmarks=self.landmarks, lm_desc=self.lm_desc,
+                    kf_poses=self.kf_poses, anchor_R=self.anchor_R, anchor_c=self.anchor_c,
+                    session_scale=self.session_scale, scale_ref_depth=self.scale_ref_depth,
+                    R_cw=self.R_cw.copy(), t_cw=self.t_cw.copy(),
+                    depth=self._median_depth() or 1.0, age=0)
+
+    def _relocalize_in(self, img, kps, desc, rl: dict) -> bool:
+        cfg = self.cfg
+        ids = np.array([i for i in rl["lm_desc"] if i in rl["landmarks"]], np.int64)
+        if len(ids) < cfg.reloc_min_inliers:
+            return self._reloc_fail("few_map")
+        map_desc = np.array([rl["lm_desc"][i] for i in ids])
+        pairs = self.matcher.knnMatch(desc, map_desc, k=2)
+        q, t = [], []
+        for m in pairs:
+            if len(m) == 2 and m[0].distance < cfg.reloc_ratio * m[1].distance and m[0].distance < 64:
+                q.append(m[0].queryIdx)
+                t.append(m[0].trainIdx)
+        if len(q) < cfg.reloc_min_inliers:
+            return self._reloc_fail("few_matches")
+        # one map point per image point and vice versa (keep the first)
+        t_arr = np.array(t)
+        _, first = np.unique(t_arr, return_index=True)
+        q = np.array(q)[first]
+        lm_ids = ids[t_arr[first]]
+        px = np.array([kps[k].pt for k in q], np.float32)
+        X = np.array([rl["landmarks"][i] for i in lm_ids])
+        un = self._undistort(px)
+        rvec0, _ = cv2.Rodrigues(rl["R_cw"])
+        ok, rvec, tvec, inl = cv2.solvePnPRansac(
+            X, un, np.eye(3), None, rvec0.copy(), rl["t_cw"].reshape(3, 1).copy(),
+            useExtrinsicGuess=True, iterationsCount=300,
+            reprojectionError=cfg.reloc_reproj_px / self.f, confidence=0.999,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not ok or inl is None or len(inl) < cfg.reloc_min_inliers:
+            return self._reloc_fail("pnp")
+        inl = inl.ravel()
+        rvec, tvec = cv2.solvePnPRefineLM(X[inl], un[inl], np.eye(3), None, rvec, tvec)
+        R_cw, t_cw = cv2.Rodrigues(rvec)[0], tvec.ravel()
+        # Plausibility: the camera cannot have jumped far from where tracking was lost.
+        c_old = -rl["R_cw"].T @ rl["t_cw"]
+        c_new = -R_cw.T @ t_cw
+        if np.linalg.norm(c_new - c_old) > cfg.reloc_max_jump_depths * rl["depth"]:
+            return self._reloc_fail("jump")
+        z = (R_cw @ X[inl].T).T[:, 2] + t_cw[2]
+        if np.mean(z > 0) < 0.95:
+            return self._reloc_fail("cheirality")
+        # Continue the old session from this pose; the inlier matches become its tracks. The session
+        # being abandoned is kept as a map in its turn.
+        self.reloc_maps = [m for m in self.reloc_maps if m is not rl]   # by identity (dicts hold arrays)
+        snap = self._snapshot()
+        if snap is not None:
+            self.reloc_maps.append(snap)
+            self.reloc_maps = self.reloc_maps[-cfg.reloc_max_maps:]
+        self.session = rl["session"]
+        self.landmarks, self.lm_desc, self.kf_poses = rl["landmarks"], rl["lm_desc"], rl["kf_poses"]
+        self.anchor_R, self.anchor_c = rl["anchor_R"], rl["anchor_c"]
+        self.session_scale, self.scale_ref_depth = rl["session_scale"], rl["scale_ref_depth"]
+        self.R_cw, self.t_cw = R_cw, t_cw
+        self.px = np.zeros((0, 2), np.float32)
+        self.lm = np.zeros(0, np.int64)
+        self.anchor_un = np.zeros((0, 2))
+        self.anchor_kf = np.zeros(0, np.int64)
+        self.track_uid = np.zeros(0, np.int64)
+        kf = self._mark_keyframe()
+        self._add_tracks(px[inl], kf)
+        self.lm[-len(inl):] = lm_ids[inl]
+        self.kf_px = self.px.copy()
+        self.kf_track_ids = self.track_uid.copy()
+        self._replenish(img)
+        self.initialized = True
+        self.lost = 0
+        self.n_reloc += 1
+        return True
+
+    def _reloc_fail(self, reason: str) -> bool:
+        self.reloc_failures[reason] = self.reloc_failures.get(reason, 0) + 1
+        return False
 
     def _replenish(self, img: np.ndarray) -> None:
         kf = len(self.kf_poses) - 1
@@ -353,6 +493,19 @@ class MonoVO:
         self._track(img, R_cur_prev)
         self.prev_img = img
 
+        if self.reloc_maps:
+            # Runs alongside the new session (which initialises and tracks as usual): if a lost
+            # session's map is recognised again, drop the new session and continue the old one.
+            for rl in self.reloc_maps:
+                rl["age"] += 1
+            self.reloc_maps = [rl for rl in self.reloc_maps if rl["age"] <= cfg.reloc_max_frames]
+            self._reloc_tick += 1
+            if self.reloc_maps and self._reloc_tick % cfg.reloc_every == 0 and self._try_relocalize(img):
+                R_wc, c_w = self._world_pose()
+                self.last_good_R, self.last_good_c = R_wc, c_w
+                return FrameResult(True, R_wc, c_w, self.session, len(self.px), int(np.sum(self.lm >= 0)),
+                                   True, "relocalized")
+
         if not self.initialized:
             if len(self.px) < cfg.init_min_inliers:
                 self._restart_reference(img)
@@ -380,12 +533,13 @@ class MonoVO:
             or self.frames_since_kf >= cfg.kf_max_frames
         ):
             self._triangulate(np.nonzero(self.lm < 0)[0])
-            self._mark_keyframe()
+            self._mark_keyframe(img)
             self._replenish(img)
             is_kf = True
             # Keep the landmark store bounded.
             if len(self.landmarks) > 20000:
                 alive = set(self.lm[self.lm >= 0].tolist())
+                alive |= set(self.lm_desc)
                 self.landmarks = {k: v for k, v in self.landmarks.items() if k in alive}
 
         R_wc, c_w = self._world_pose()
@@ -396,6 +550,10 @@ class MonoVO:
         return FrameResult(True, R_wc, c_w, self.session, len(self.px), n_inl, is_kf, "ok")
 
     def _start_new_session(self, img: np.ndarray) -> None:
+        snap = self._snapshot()
+        if snap is not None:
+            self.reloc_maps.append(snap)
+            self.reloc_maps = self.reloc_maps[-self.cfg.reloc_max_maps:]
         self._reset_session(self.last_good_R, self.last_good_c, self.last_median_depth)
         # The new session's map starts at its own identity frame, attached at the last good pose.
         self._restart_reference(img)

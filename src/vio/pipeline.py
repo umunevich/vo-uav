@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from src.vio import so3
-from src.vio.eskf import ErrorStateEKF, EskfConfig
+from src.vio.eskf import LAM_, ErrorStateEKF, EskfConfig
 from src.vio.euroc import EurocSequence, imu_segment
 from src.vio.frontend import FrontendConfig, FrameResult, MonoVO
 from src.vio.initializer import align_session_known_gravity, visual_inertial_alignment
@@ -42,6 +42,9 @@ class VioConfig:
     # "aligned": jointly fit velocity and scale on the first reacq_align_min_s..max_s of the
     # session with gravity known from the filter attitude (align_session_known_gravity).
     reacq_mode: str = "ratio"
+    # Remember the filter's scale of every VO session; when the frontend relocalises into an
+    # earlier session, restore that scale instead of re-acquiring it.
+    session_scale_memory: bool = True
     reacq_align_stride: int = 4          # frames between samples (0.2 s)
     reacq_align_min_s: float = 1.0
     reacq_align_max_s: float = 3.0
@@ -125,6 +128,8 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
     consecutive_rej = 0
     n_realign = 0
     reacq_win: list[tuple[int, FrameResult]] = []
+    session_lam: dict[int, tuple[float, float]] = {}   # VO session -> (log scale, sigma) when left
+    n_scale_restored = 0
     n_reacq_aligned = 0
     n_reacq_ratio = 0
 
@@ -236,14 +241,23 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         if fr.ok:
             frames_since_clone += 1
             if fr.session != clone_session:
-                # New VO session: its scale is unrelated to the old one; re-acquire.
                 n_session_switches += 1
-                realign_pending = True
+                if not reacq:
+                    session_lam[clone_session] = (float(ekf.lam), float(np.sqrt(ekf.P[LAM_, LAM_])))
                 sess_win = []
                 ekf.clone()
                 clone_frame, clone_session, frames_since_clone, clone_t_ns = fr, fr.session, 0, t_ns
-                reacq, reacq_t0 = True, t_ns
-                reacq_win = [(i, fr)]
+                if vio_cfg.session_scale_memory and fr.session in session_lam:
+                    # Relocalised into an earlier session: its map, hence its scale, is unchanged.
+                    lam_s, sig_s = session_lam[fr.session]
+                    ekf.reset_scale(lam_s, max(sig_s, 0.03))
+                    n_scale_restored += 1
+                    reacq = False
+                else:
+                    # New VO session: its scale is unrelated to the old one; re-acquire.
+                    realign_pending = True
+                    reacq, reacq_t0 = True, t_ns
+                    reacq_win = [(i, fr)]
             elif reacq and vio_cfg.reacq_mode == "aligned":
                 if i - reacq_win[-1][0] >= vio_cfg.reacq_align_stride:
                     reacq_win.append((i, fr))
@@ -329,7 +343,7 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         "frames": n,
         "stopped": stopped,
         "vo_ok_frames": int(sum(f.ok for f in frames)),
-        "vo_sessions": int(vo.session + 1),
+        "vo_sessions": int(vo._next_session),
         "vo_ms_per_frame": 1000 * t_vo / max(n, 1),
         "ekf_ms_per_frame": 1000 * t_ekf / max(n, 1),
         "vio_initialized": initialized,
@@ -340,6 +354,8 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         "vio_realignments": n_realign,
         "vio_reacq_aligned": n_reacq_aligned,
         "vio_reacq_ratio": n_reacq_ratio,
+        "vo_relocalizations": vo.n_reloc,
+        "vio_scale_restored": n_scale_restored,
         "vio_final_scale": float(np.exp(ekf.lam)) if initialized else float("nan"),
         "vio_final_bg": ekf.bg.tolist(),
         "vio_final_ba": ekf.ba.tolist(),
