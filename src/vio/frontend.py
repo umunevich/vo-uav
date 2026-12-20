@@ -53,11 +53,15 @@ class FrontendConfig:
     pnp_min_inliers: int = 15
     pnp_reproj_px: float = 2.0
     kf_parallax_px: float = 20.0
+    # Parallax thresholds above are angles in disguise. If set, they are meant at this focal length
+    # and rescaled to the camera's (x f / parallax_ref_focal_px); None keeps raw pixels (EuRoC).
+    parallax_ref_focal_px: float | None = None
     kf_min_landmarks: int = 120
     kf_max_frames: int = 15
     tri_min_angle_deg: float = 1.0
     tri_max_reproj_px: float = 2.0
     max_lost: int = 3
+    fisheye_max_angle_deg: float = 75.0   # equidistant model only; see MonoVO._valid_mask
     # Relocalisation: after a tracking loss a new session starts as usual, and for up to
     # reloc_max_frames the frontend also tries to localise against the lost session's map (ORB
     # descriptors of its landmarks, PnP). On success the old session continues (same session id,
@@ -86,10 +90,17 @@ class FrameResult:
 
 
 class MonoVO:
-    def __init__(self, K: np.ndarray, dist: np.ndarray | None, cfg: FrontendConfig | None = None):
+    def __init__(self, K: np.ndarray, dist: np.ndarray | None, cfg: FrontendConfig | None = None,
+                 model: str = "radtan"):
         self.K = np.asarray(K, dtype=np.float64)
         self.dist = np.zeros(4) if dist is None else np.asarray(dist, dtype=np.float64)
+        if model not in ("radtan", "equidistant"):
+            raise ValueError(f"unknown camera model {model}")
+        self.model = model
+        self._valid: np.ndarray | None = None   # fisheye: pixels whose ray is within fisheye_max_angle
         self.cfg = cfg or FrontendConfig()
+        ref = self.cfg.parallax_ref_focal_px
+        self._par_k = 1.0 if ref is None else float(0.5 * (self.K[0, 0] + self.K[1, 1])) / ref
         self.f = float(0.5 * (self.K[0, 0] + self.K[1, 1]))
         self.lk_params = dict(
             winSize=(self.cfg.lk_win, self.cfg.lk_win),
@@ -140,12 +151,38 @@ class MonoVO:
     def _undistort(self, px: np.ndarray) -> np.ndarray:
         if len(px) == 0:
             return np.zeros((0, 2))
-        return cv2.undistortPoints(px.reshape(-1, 1, 2).astype(np.float64), self.K, self.dist).reshape(-1, 2)
+        pts = px.reshape(-1, 1, 2).astype(np.float64)
+        if self.model == "equidistant":
+            return cv2.fisheye.undistortPoints(pts, self.K, self.dist).reshape(-1, 2)
+        return cv2.undistortPoints(pts, self.K, self.dist).reshape(-1, 2)
+
+    def _project(self, f: np.ndarray) -> np.ndarray:
+        """Camera-frame rays (z > 0) to pixels through the distortion model."""
+        if self.model == "equidistant":
+            out, _ = cv2.fisheye.projectPoints(f.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), self.K, self.dist)
+        else:
+            out, _ = cv2.projectPoints(f, np.zeros(3), np.zeros(3), self.K, self.dist)
+        return out.reshape(-1, 2)
+
+    def _valid_mask(self, shape) -> np.ndarray | None:
+        """Fisheye only: 255 where the viewing ray is within ``fisheye_max_angle_deg`` of the
+        optical axis. Normalised coordinates tan(theta) explode towards 90 deg, so features
+        further out are neither detected nor kept."""
+        if self.model != "equidistant":
+            return None
+        if self._valid is None or self._valid.shape != shape:
+            h, w = shape
+            ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
+            # equidistant: r = f * theta_d, theta_d = theta (1 + k1 theta^2 + ...) ~ theta
+            r = np.hypot((xs - self.K[0, 2]) / self.K[0, 0], (ys - self.K[1, 2]) / self.K[1, 1])
+            self._valid = np.where(r < np.deg2rad(self.cfg.fisheye_max_angle_deg), 255, 0).astype(np.uint8)
+        return self._valid
 
     def _detect(self, img: np.ndarray, existing: np.ndarray, n: int) -> np.ndarray:
         if n <= 0:
             return np.zeros((0, 2), np.float32)
-        mask = np.full(img.shape, 255, np.uint8)
+        valid = self._valid_mask(img.shape)
+        mask = np.full(img.shape, 255, np.uint8) if valid is None else valid.copy()
         for p in existing:
             cv2.circle(mask, (int(p[0]), int(p[1])), self.cfg.min_distance, 0, -1)
         pts = cv2.goodFeaturesToTrack(
@@ -182,8 +219,7 @@ class MonoVO:
         out = px.astype(np.float64).copy()
         front = f[:, 2] > 1e-3
         if front.any():
-            proj, _ = cv2.projectPoints(f[front], np.zeros(3), np.zeros(3), self.K, self.dist)
-            out[front] = proj.reshape(-1, 2)
+            out[front] = self._project(f[front])
         return out.astype(np.float32)
 
     def _track(self, img: np.ndarray, R_cur_prev: np.ndarray | None = None) -> None:
@@ -205,6 +241,11 @@ class MonoVO:
         h, w = img.shape
         p1 = p1.reshape(-1, 2)
         inside = (p1[:, 0] >= 0) & (p1[:, 0] < w) & (p1[:, 1] >= 0) & (p1[:, 1] < h)
+        valid = self._valid_mask(img.shape)
+        if valid is not None:
+            xi = np.clip(p1[:, 0].astype(int), 0, w - 1)
+            yi = np.clip(p1[:, 1].astype(int), 0, h - 1)
+            inside &= valid[yi, xi] > 0
         good = st.ravel().astype(bool) & st2.ravel().astype(bool) & (fb < self.cfg.fb_threshold_px) & inside
         self.px = p1.astype(np.float32)
         self._keep(good)
@@ -303,7 +344,7 @@ class MonoVO:
         un0 = self.anchor_un
         un1 = self._undistort(self.px)
         parallax = float(np.median(np.linalg.norm(un1 - un0, axis=1))) * self.f
-        if parallax < cfg.init_min_parallax_px:
+        if parallax < cfg.init_min_parallax_px * self._par_k:
             return False
         E, mask = cv2.findEssentialMat(un0, un1, np.eye(3), cv2.RANSAC, 0.999, cfg.ransac_px / self.f)
         if E is None or E.shape != (3, 3):
@@ -347,7 +388,7 @@ class MonoVO:
 
     def _try_relocalize(self, img: np.ndarray) -> bool:
         """Localise ``img`` against the saved maps (newest first); on success continue that session."""
-        kps = self.orb.detect(img, None)
+        kps = self.orb.detect(img, self._valid_mask(img.shape))
         for kp in kps:
             kp.angle = 0.0      # upright descriptors, like the map's (roll changes little over a loss)
         kps, desc = self.orb.compute(img, kps)
@@ -528,7 +569,7 @@ class MonoVO:
         is_kf = False
         n_lm = int(np.sum(self.lm >= 0))
         if (
-            self._parallax_since_kf() > cfg.kf_parallax_px
+            self._parallax_since_kf() > cfg.kf_parallax_px * self._par_k
             or n_lm < cfg.kf_min_landmarks
             or self.frames_since_kf >= cfg.kf_max_frames
         ):

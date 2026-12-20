@@ -102,7 +102,7 @@ def run_sequence(seq: EurocSequence, *, fe_cfg: FrontendConfig | None = None,
         **vio_cfg.eskf,
     )
 
-    vo = MonoVO(cam.K, cam.dist, fe_cfg)
+    vo = MonoVO(cam.K, cam.dist, fe_cfg, model=cam.model)
     vo_traj, vio_traj = Trajectory(), Trajectory()
     frames: list[FrameResult] = []
     n = len(seq) if max_frames is None else min(len(seq), max_frames)
