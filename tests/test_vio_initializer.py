@@ -57,3 +57,38 @@ def test_alignment_recovers_scale_gravity_and_gyro_bias():
     assert np.degrees(np.arccos(np.dot(res.g_v, g_expected) / 9.81**2)) < 0.5
     # Gravity-aligned world: rotated gravity points straight down.
     np.testing.assert_allclose(res.R_wv @ res.g_v, [0, 0, -9.81], atol=1e-6)
+
+
+def test_session_alignment_with_known_gravity_recovers_scale_and_velocity():
+    from src.vio.initializer import align_session_known_gravity
+
+    R_vw = so3.exp(np.array([0.4, 0.2, -0.7]))
+    c_v, R_vc, preints, R_bc, t_bc, vel = _simulate(np.zeros(3), 3.0, R_vw)
+    # 1.2 s window, as used for scale re-acquisition of a new VO session
+    k = 13
+    res = align_session_known_gravity(c_v[:k], R_vc[:k], preints[:k - 1], R_bc, t_bc, R_vw @ GRAVITY)
+    assert res.ok
+    assert abs(res.scale - 3.0) / 3.0 < 0.01
+    assert res.sigma_lam < 0.01
+    # velocity of the body at the last sample, in frame V (body velocity = pos'(t))
+    np.testing.assert_allclose(R_vw.T @ res.v_last_v, vel(0.1 * (k - 1)), atol=0.02)
+
+
+def test_session_alignment_reports_large_uncertainty_without_acceleration():
+    """Constant velocity: scale and velocity are not separable; the fit must say so."""
+    from src.vio.initializer import align_session_known_gravity
+
+    dt, v = 0.005, np.array([0.5, 0.2, 0.0])
+    R_bc, t_bc = np.eye(3), np.zeros(3)
+    rng = np.random.default_rng(0)
+    c_v, R_vc, preints = [], [], []
+    for k in range(13):
+        c_v.append(v * 0.1 * k / 2.0 + rng.normal(0, 1e-3, 3))
+        R_vc.append(np.eye(3))
+        if k:
+            pre = ImuPreintegrator()
+            for _ in range(20):
+                pre.integrate(dt, np.zeros(3), -GRAVITY + rng.normal(0, 0.05, 3))
+            preints.append(pre)
+    res = align_session_known_gravity(np.array(c_v), R_vc, preints, R_bc, t_bc, GRAVITY)
+    assert (not res.ok) or res.sigma_lam > 0.2

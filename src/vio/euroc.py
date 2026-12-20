@@ -9,6 +9,12 @@ Layout (per sequence)::
     <root>/mav0/imu0/data.csv            # ts [ns], w_x,w_y,w_z [rad/s], a_x,a_y,a_z [m/s^2]
     <root>/mav0/state_groundtruth_estimate0/data.csv   # ts, p, q(wxyz), v, b_w, b_a
 
+TUM-VI (Schubert et al., 2018) in its EuRoC-style export (``dataset-roomN_512_16``) is read by the
+same ``load_sequence``: ``mav0/cam0``, ``mav0/imu0``, motion-capture ground truth in
+``mav0/mocap0/data.csv`` (ts, p, q(wxyz) of the IMU) and the calibration in ``dso/camchain.yaml``
+(Kalibr: ``T_cam_imu``, equidistant fisheye) and ``dso/imu_config.yaml``. Its 16-bit images are
+read as 8-bit.
+
 All timestamps are kept as int64 nanoseconds. Frames follow the EuRoC convention:
 ``T_BS`` maps sensor coordinates into the body frame (body == IMU for EuRoC).
 Ground truth is only exposed for *evaluation*; the estimators never read it.
@@ -38,17 +44,21 @@ SEQUENCE_DIRS: dict[str, str] = {
     "V2_01_easy": "vicon_room2/V2_01_easy",
     "V2_02_medium": "vicon_room2/V2_02_medium",
     "V2_03_difficult": "vicon_room2/V2_03_difficult",
+    # TUM-VI (512x512, 16-bit, EuRoC-style export). room1 is the development sequence for
+    # adapting the loader; room2..room6 are held out.
+    **{f"room{k}": f"tumvi/dataset-room{k}_512_16" for k in range(1, 7)},
 }
 
 
 @dataclass(frozen=True)
 class CameraCalib:
     K: np.ndarray            # 3x3 intrinsics
-    dist: np.ndarray         # radial-tangential (k1, k2, p1, p2)
+    dist: np.ndarray         # radtan: (k1, k2, p1, p2); equidistant: (k1, k2, k3, k4)
     width: int
     height: int
     rate_hz: float
     T_BS: np.ndarray         # 4x4, camera -> body
+    model: str = "radtan"    # "radtan" (EuRoC) or "equidistant" (Kannala-Brandt fisheye, TUM-VI)
 
     @property
     def R_BC(self) -> np.ndarray:
@@ -99,6 +109,8 @@ class EurocSequence:
     cam: CameraCalib
     imu_calib: ImuCalib
     imu: ImuData
+    gt_csv: Path | None = None
+    gt_format: str = "euroc"      # "euroc": state_groundtruth_estimate0; "mocap": ts, p, q only
     _gt: GroundTruth | None = field(default=None, repr=False)
 
     def __len__(self) -> int:
@@ -113,12 +125,15 @@ class EurocSequence:
     def ground_truth(self) -> GroundTruth:
         """Ground truth — for evaluation only (never passed to the estimators)."""
         if self._gt is None:
-            self._gt = load_ground_truth(self.root / "mav0/state_groundtruth_estimate0/data.csv")
+            if self.gt_format == "mocap":
+                self._gt = load_mocap_ground_truth(self.gt_csv)
+            else:
+                self._gt = load_ground_truth(self.gt_csv)
         return self._gt
 
     @property
     def has_ground_truth(self) -> bool:
-        return (self.root / "mav0/state_groundtruth_estimate0/data.csv").is_file()
+        return self.gt_csv is not None and self.gt_csv.is_file()
 
 
 def datasets_root() -> Path:
@@ -211,8 +226,55 @@ def load_ground_truth(data_csv: Path) -> GroundTruth:
     )
 
 
+def load_mocap_ground_truth(data_csv: Path) -> GroundTruth:
+    """TUM-VI motion capture: ts, p, q(wxyz) of the IMU; no velocity or biases (NaN)."""
+    rows = _read_csv_rows(data_csv)
+    t = np.array([int(r[0]) for r in rows], dtype=np.int64)
+    vals = np.array([[float(x) for x in r[1:8]] for r in rows], dtype=np.float64)
+    order = np.argsort(t, kind="stable")
+    t, vals = t[order], vals[order]
+    nan = np.full((len(t), 3), np.nan)
+    return GroundTruth(t_ns=t, p=vals[:, 0:3], q_wxyz=vals[:, 3:7], v=nan, bg=nan, ba=nan.copy())
+
+
+def _load_tumvi(seq_dir: Path) -> EurocSequence:
+    mav0 = seq_dir / "mav0"
+    chain = yaml.safe_load((seq_dir / "dso/camchain.yaml").read_text(encoding="utf-8"))["cam0"]
+    if chain.get("camera_model") != "pinhole" or chain.get("distortion_model") != "equidistant":
+        raise ValueError(f"Unexpected TUM-VI camera model {chain.get('camera_model')}/{chain.get('distortion_model')}")
+    fu, fv, cu, cv_ = (float(x) for x in chain["intrinsics"])
+    width, height = (int(x) for x in chain["resolution"])
+    T_cam_imu = np.asarray(chain["T_cam_imu"], dtype=np.float64)
+    cam = CameraCalib(
+        K=np.array([[fu, 0.0, cu], [0.0, fv, cv_], [0.0, 0.0, 1.0]]),
+        dist=np.asarray(chain["distortion_coeffs"], dtype=np.float64),
+        width=width, height=height, rate_hz=20.0,
+        T_BS=np.linalg.inv(T_cam_imu),               # camera -> IMU (body)
+        model="equidistant",
+    )
+    icfg = yaml.safe_load((seq_dir / "dso/imu_config.yaml").read_text(encoding="utf-8"))
+    imu_calib = ImuCalib(   # the dataset's recommended (inflated) noise values
+        T_BS=np.eye(4), rate_hz=float(icfg.get("update_rate", 200.0)),
+        gyro_noise_density=float(icfg["gyroscope_noise_density"]),
+        gyro_random_walk=float(icfg["gyroscope_random_walk"]),
+        accel_noise_density=float(icfg["accelerometer_noise_density"]),
+        accel_random_walk=float(icfg["accelerometer_random_walk"]),
+    )
+    rows = _read_csv_rows(mav0 / "cam0/data.csv")
+    cam_t = np.array([int(r[0]) for r in rows], dtype=np.int64)
+    files = [mav0 / "cam0/data" / r[1] for r in rows]
+    order = np.argsort(cam_t, kind="stable")
+    return EurocSequence(
+        name=seq_dir.name, root=seq_dir, cam_t_ns=cam_t[order], cam_files=[files[i] for i in order],
+        cam=cam, imu_calib=imu_calib, imu=load_imu(mav0 / "imu0/data.csv"),
+        gt_csv=mav0 / "mocap0/data.csv", gt_format="mocap",
+    )
+
+
 def load_sequence(name_or_path: str | Path, root: Path | None = None) -> EurocSequence:
     seq_dir = resolve_sequence_dir(name_or_path, root)
+    if (seq_dir / "dso/camchain.yaml").is_file() and not (seq_dir / "mav0/cam0/sensor.yaml").is_file():
+        return _load_tumvi(seq_dir)
     mav0 = seq_dir / "mav0"
     rows = _read_csv_rows(mav0 / "cam0/data.csv")
     cam_t = np.array([int(r[0]) for r in rows], dtype=np.int64)
@@ -229,6 +291,7 @@ def load_sequence(name_or_path: str | Path, root: Path | None = None) -> EurocSe
         cam=load_camera_calib(mav0 / "cam0/sensor.yaml"),
         imu_calib=imu_calib,
         imu=load_imu(mav0 / "imu0/data.csv"),
+        gt_csv=mav0 / "state_groundtruth_estimate0/data.csv",
     )
 
 

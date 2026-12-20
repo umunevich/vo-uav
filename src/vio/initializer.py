@@ -165,3 +165,60 @@ def visual_inertial_alignment(
         velocities_v=vel,
         R_wv=gravity_alignment_rotation(g),
     )
+
+
+@dataclass
+class SessionAlignment:
+    ok: bool
+    scale: float = float("nan")
+    v_last_v: np.ndarray | None = None    # velocity at the last sample, VO-session frame
+    sigma_lam: float = float("inf")       # 1-sigma of log(scale) from the least-squares fit
+
+
+def align_session_known_gravity(
+    c_v: np.ndarray,
+    R_vc: list[np.ndarray],
+    preints: list[ImuPreintegrator],
+    R_bc: np.ndarray,
+    t_bc: np.ndarray,
+    g_v: np.ndarray,
+) -> SessionAlignment:
+    """Scale and velocities of a short VO session with gravity already known.
+
+    Used after a VO session switch while the filter is running: its attitude is still
+    well constrained (gyro + gravity), so the gravity direction in the session frame ``g_v``
+    is known, and only the velocities and the scale are unknown. Unlike a ratio of the
+    filter's IMU-predicted motion to the VO motion, this does not depend on the filter's
+    velocity, which can be badly off after seconds of IMU-only dead reckoning.
+    ``preints`` must be integrated with the filter's current bias estimates.
+    """
+    n = len(c_v)
+    if n < 4 or len(preints) != n - 1:
+        return SessionAlignment(False)
+    R_vb = [R @ R_bc.T for R in R_vc]
+    nv = 3 * n
+    rows_A, rows_b = [], []
+    for k, pre in enumerate(preints):
+        T = pre.dt
+        Ak = np.zeros((6, nv + 1))
+        Ak[0:3, 3 * k:3 * k + 3] = -np.eye(3) * T
+        Ak[0:3, -1] = c_v[k + 1] - c_v[k]
+        rhs_p = R_vb[k] @ pre.dp + (R_vb[k + 1] - R_vb[k]) @ t_bc + 0.5 * g_v * T * T
+        Ak[3:6, 3 * k:3 * k + 3] = -np.eye(3)
+        Ak[3:6, 3 * (k + 1):3 * (k + 1) + 3] = np.eye(3)
+        rhs_v = R_vb[k] @ pre.dv + g_v * T
+        w = 1.0 / max(T, 1e-3)
+        rows_A.append(Ak * w)
+        rows_b.append(np.concatenate([rhs_p, rhs_v]) * w)
+    A, b = np.vstack(rows_A), np.concatenate(rows_b)
+    x, *_ = np.linalg.lstsq(A, b, rcond=None)
+    s = float(x[-1])
+    if not np.isfinite(s) or s <= 0:
+        return SessionAlignment(False)
+    dof = max(len(b) - len(x), 1)
+    sigma2 = float(np.sum((A @ x - b) ** 2)) / dof
+    try:
+        cov_s = sigma2 * float(np.linalg.inv(A.T @ A)[-1, -1])
+    except np.linalg.LinAlgError:
+        return SessionAlignment(False)
+    return SessionAlignment(True, s, x[3 * (n - 1):3 * n].copy(), float(np.sqrt(max(cov_s, 0.0))) / s)
